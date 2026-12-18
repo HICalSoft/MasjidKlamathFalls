@@ -1,0 +1,104 @@
+name: Backup khutbahs from Gitea
+
+# Golden copy : https://marryislam.com:3000/isaleh/khutbahs
+#               folder YassirQadhiSirahOfTheProphet/  (read-only source)
+# Backup      : khutbahs/ folder in THIS repo (HICalSoft/MasjidKlamathFalls)
+#
+# Khutbahs are pulled from the Gitea repo and committed into this repo's
+# khutbahs/ folder. The Gitea repo is NEVER modified (its deploy key is
+# read-only).
+#
+# Notes:
+# - Scheduled runs only execute on the default branch (main).
+# - GitHub can delay scheduled runs by a few minutes during high load.
+# - Mirroring: khutbahs/Khutbah_SirahOfTheProphet-*.docx files that no longer
+#   exist in the golden copy are removed from the backup. Other files in
+#   khutbahs/ are never touched.
+# - Safety: if the golden folder is missing or empty, the run aborts without
+#   touching the backup.
+
+on:
+  schedule:
+    - cron: "0 * * * *" # every hour on the hour (UTC). Change to taste.
+  workflow_dispatch: # adds a manual "Run workflow" button
+
+permissions:
+  contents: write # needed to push the backup commit to this repo
+
+concurrency:
+  group: backup-gitea
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout this repo (the backup)
+        uses: actions/checkout@v4
+
+      - name: Set up read-only Gitea SSH access
+        env:
+          GITEA_SSH_KEY: ${{ secrets.GITEA_SSH_KEY }}
+        run: |
+          set -eu
+          mkdir -p ~/.ssh
+          printf '%s\n' "$GITEA_SSH_KEY" > ~/.ssh/gitea_deploy_key
+          chmod 600 ~/.ssh/gitea_deploy_key
+          # Pinned host keys for marryislam.com:3001 (captured via ssh-keyscan)
+          {
+            printf '%s\n' "[marryislam.com]:3001 ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBJtuf8ejEhqs6wxKXTU7zTqJXLW5mEMWD6c3+ZbkejDv4PiWZ1jEPJBSjdmJwVb9Qa3w2VUEkLKb96ABChekiUM="
+            printf '%s\n' "[marryislam.com]:3001 ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCl37SSNSIuxARBSlN5EH1nPSkxe0Scy6zvBTc98VDTI7BV0uYyXyUq6wUdEHhaeV/P9MG2Gc7CFVDZMBWKDNAeNs88kH/eW8rClrInYOvCx1yEOs425SNycbadfDxASjDy677VTxN4tIfgOwMTzUu9c8+Y6j4jUSpXvfeTuZ8c+S4OQUeDXeW6WgC3fmhDNeidMG/E0qSTmX0pjBXp9LzHWGINL0dfzkTgYauT72w164UeSl9BS9AQ+dUlDK9jv+CF7NXJQMV5zWKZAnwZduPb108Jlm8+jkc9s8M5grUXP/UohTLmiRX1o2JPBy3GI/caMj5IyDYIfgDeRIcJ9W7yj81+Tyt+Tm1dTn8N4V6UYMGirgdZ78O/mcxYN5+EsRtiLi8XRtYopU6gPjfnPix9lRxuep7H3cASMr9mscUSKupR7krhhOZxX50e3rGR39gy62F3moZ2S+q55qRiBUHi4khGydgPqBFe+DCCa/cldph2u4Ln4rCn2qW5Qgw6iak="
+            printf '%s\n' "[marryislam.com]:3001 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAE21pYbXfSTJzUY/ZgSKE9RSHIvPYVPaviKM/XpMmm5"
+          } > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Clone golden copy from Gitea (read-only)
+        run: |
+          set -eu
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/gitea_deploy_key -o IdentitiesOnly=yes"
+          git clone --depth 1 ssh://git@marryislam.com:3001/isaleh/khutbahs.git /tmp/golden
+
+      - name: Mirror khutbahs into this repo's khutbahs/ folder
+        run: |
+          set -eu
+          src=/tmp/golden/YassirQadhiSirahOfTheProphet
+          if [ ! -d "$src" ]; then
+            echo "::error::Golden folder YassirQadhiSirahOfTheProphet/ not found in Gitea repo"
+            exit 1
+          fi
+          shopt -s nullglob
+          files=("$src"/*.docx)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::Golden folder has no .docx files - aborting to protect the backup"
+            exit 1
+          fi
+          mkdir -p khutbahs
+          cp -f "${files[@]}" khutbahs/
+          # Remove backup files that no longer exist in the golden copy
+          # (scoped to the Sirah pattern; other files in khutbahs/ untouched)
+          for f in khutbahs/Khutbah_SirahOfTheProphet-*.docx; do
+            [ -e "$f" ] || continue
+            base=${f##*/}
+            if [ ! -e "$src/$base" ]; then
+              echo "Removing stale backup file: $base"
+              rm -f "$f"
+            fi
+          done
+          echo "Golden copy has ${#files[@]} docx files; khutbahs/ now has $(find khutbahs -maxdepth 1 -name 'Khutbah_SirahOfTheProphet-*.docx' | wc -l) Sirah docx files."
+
+      - name: Commit and push backup if changed
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          golden_sha=$(git -C /tmp/golden rev-parse --short HEAD)
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote set-url origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes - backup already up to date."
+            exit 0
+          fi
+          git commit -m "Backup khutbahs from Gitea golden copy@${golden_sha} ($(date -u '+%Y-%m-%d %H:%M UTC'))"
+          git push origin HEAD
