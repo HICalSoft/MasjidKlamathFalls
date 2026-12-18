@@ -42,8 +42,17 @@ jobs:
         run: |
           set -eu
           mkdir -p ~/.ssh
-          printf '%s\n' "$GITEA_SSH_KEY" > ~/.ssh/gitea_deploy_key
+          # Write the key, stripping CR characters: CRLF corruption makes
+          # OpenSSH fail with "Load key ...: error in libcrypto"
+          printf '%s\n' "$GITEA_SSH_KEY" | tr -d '\r' > ~/.ssh/gitea_deploy_key
           chmod 600 ~/.ssh/gitea_deploy_key
+          # Verify the secret holds exactly the expected deploy key
+          fp=$(ssh-keygen -y -f ~/.ssh/gitea_deploy_key 2>/dev/null | ssh-keygen -lf - 2>/dev/null | awk '{print $2}' || true)
+          if [ "$fp" != "SHA256:kQyvuBRXERjlo2GDJsLog/GO4Zycr61rP/rrEjeT448" ]; then
+            echo "::error::GITEA_SSH_KEY does not contain the expected deploy key (parsed: '${fp:-NOTHING}', $(wc -c < ~/.ssh/gitea_deploy_key) bytes). Re-copy khutbahs-gitea-sync/gitea_deploy_key into the secret using Git Bash (cat gitea_deploy_key | clip), including the BEGIN/END lines."
+            exit 1
+          fi
+          echo "Deploy key verified: $fp"
           # Pinned host keys for marryislam.com:3001 (captured via ssh-keyscan)
           {
             printf '%s\n' "[marryislam.com]:3001 ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBJtuf8ejEhqs6wxKXTU7zTqJXLW5mEMWD6c3+ZbkejDv4PiWZ1jEPJBSjdmJwVb9Qa3w2VUEkLKb96ABChekiUM="
